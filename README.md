@@ -34,7 +34,7 @@ The real goal was to understand. I wrote Simfa to learn object-oriented programm
 
 ## Routing
 
-Routes live in `routes/web.php` (and `routes/api.php` for the API interface). A route maps a path to a closure, a view name or a `[Controller, method]` pair. Routes can be named, so links don't hard-code URLs, and a `magic` route captures the last path segment as a variable.
+Routes live in `routes/web.php` (and `routes/api.php` for the API interface). A route maps a path to a closure, a view name or a `[Controller, method]` pair. Routes can be named, so links don't hard-code URLs, and a `magic` route turns the last path segment into a variable: the name in `{braces}` is the model property to look the record up by, and `route()` fills it back in.
 
 `routes/web.php`
 
@@ -48,7 +48,7 @@ Router::get('/', [PostController::class, 'index'])->name('home');
 Router::request('/post/new', [PostController::class, 'create'])->name('post.new');
 
 // "magic" route: /post/my-first-post -> show() receives the Post whose slug matches
-Router::magic('/post', [PostController::class, 'show', 'slug']);
+Router::magic('/post/{slug}', [PostController::class, 'show'])->name('post.show');
 
 // keep old links alive
 Router::redirect('/feed', '/');
@@ -58,17 +58,19 @@ Router::redirect('/feed', '/');
 
 ```php
 <a href="<?= route('post.new') ?>">Write a post</a>
+<a href="<?= route('post.show', $post->getSlug()) ?>"><?= $post->getTitle() ?></a>
 ```
 
 ## Controllers and dependency injection
 
-Controllers extend `Simfa\Action\Controller`. Before calling an action, the router reads its signature with reflection and builds every argument: the current `Request`, `Session` or other app services by name, any class by type, and for a model bound to a magic route it runs the lookup itself. A slug that matches nothing becomes a 404 before your code runs.
+Controllers extend `Simfa\Action\Controller`. Before calling an action, the router reads its signature with reflection and builds every argument: the current `Request`, `Session` or other app services by name, any class by type, and for a model bound to a magic route it runs the lookup itself. A slug that matches nothing becomes a 404 before your code runs. Every action also passes through the built-in IP firewall middleware first.
 
 `src/Controller/PostController.php`
 
 ```php
 namespace Controller;
 
+use Middleware\AuthMiddleware;
 use Model\Post;
 use Simfa\Action\Controller;
 use Simfa\Framework\Request;
@@ -83,7 +85,11 @@ class PostController extends Controller
 
     public function show(Post $post): string
     {
-        return $this->render('post.show', ['post' => $post, 'title' => $post->getTitle()]);
+        return $this->render('post.show', [
+            'post'  => $post,
+            'title' => $post->getTitle(),
+            'draft' => $post->getStatus() == 0,
+        ]);
     }
 
     public function create(Post $post, Request $request): string
@@ -165,6 +171,7 @@ class mg0001_creating_user_table
             $table->string('password')->nullable();
             $table->smallInt('status')->default(0);
             $table->string('picture')->nullable();
+            $table->string('ip_address')->nullable();
             $table->timestamps();
 
             return $table;
@@ -180,7 +187,7 @@ class mg0001_creating_user_table
 
 ## The Gaster template engine
 
-Views are `.gaster.php` files compiled to plain PHP and cached in `var/cache/gaster`, recompiled when the source changes. Variables are escaped by default, and there are layouts with sections, conditionals, comments and a CSRF tag.
+Views are `.gaster.php` files compiled to plain PHP and cached in `var/cache/gaster`, recompiled when the source changes. `{{ var }}` is escaped with `htmlspecialchars`. There are layouts (`@layout`, with `@yield` in the layout file and `@section` in the view), `@include`, `@if` / `@elseif` / `@else`, `{{-- comments --}}` and a `@csrf` tag. Layouts live in `views/layout/<name>.layout.php`.
 
 `views/templates/post/show.gaster.php`
 
@@ -191,7 +198,7 @@ Views are `.gaster.php` files compiled to plain PHP and cached in `var/cache/gas
     {{-- escaped with htmlspecialchars --}}
     <h1>{{ title }}</h1>
 
-    @if($post->getStatus() == 0)
+    @if($draft)
         <p class="draft">Draft</p>
     @else
         <p>Published</p>
@@ -218,25 +225,28 @@ A middleware is a class with an `execute()` method that runs before the action. 
 `src/Middleware/AuthMiddleware.php`
 
 ```php
+namespace Middleware;
+
 use Simfa\Framework\Application;
 use Simfa\Framework\Exception\ForbiddenException;
 use Simfa\Framework\Middleware\BaseMiddleware;
 
 class AuthMiddleware extends BaseMiddleware
 {
+    // $this->action holds the actions passed to the constructor; empty means all of them
     public function execute()
     {
         $action = Application::$APP->controller->action;
 
-        if (in_array($action, $this->action) && !Application::$APP->session->get('user'))
+        if (Application::isGuest() && (empty($this->action) || in_array($action, $this->action)))
             throw new ForbiddenException();
     }
 }
 ```
 
-- Sessions with flash messages and CSRF tokens checked on every form
-- HttpOnly session cookies, persistent login tokens with expiry
-- Maintenance mode that still lets chosen IP addresses in
+- Sessions with flash messages. Every generated form carries a CSRF token, and with `CSRF_VERIFICATION` on, a request without a valid one is rejected
+- Remember-me login tokens with an expiry, kept in HttpOnly cookies
+- Maintenance mode that still lets localhost and chosen IP addresses in
 - Errors mapped to clean 403, 404 and 500 pages, full traces in dev
 
 ## The console
@@ -244,13 +254,14 @@ class AuthMiddleware extends BaseMiddleware
 `bin/console` handles the boring parts. Any class you put in `src/Command` is picked up as a new command.
 
 ```bash
-php bin/console make:controller Post     # controller + its view
+php bin/console make:controller Post     # controller, a view and a route
 php bin/console make:entity Post         # model class
 php bin/console migrate:create           # new migration file
 php bin/console migrate:migrate          # run pending migrations
+php bin/console migrate:down 1           # roll back the last migration
 php bin/console cache:clear              # drop compiled templates
 php bin/console server:start             # local dev server (also stop, status, log)
-php bin/console down 10.0.0.5            # maintenance mode, this IP still allowed
+php bin/console down 10.0.0.5            # maintenance mode (localhost and this IP still get in)
 php bin/console up
 ```
 
